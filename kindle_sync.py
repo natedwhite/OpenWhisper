@@ -313,8 +313,8 @@ def _parse_kindle_time_ms(ts_str: str) -> int:
 def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
     """Return `(kindle_total_pos, [(href, char_len), ...])` for an EPUB.
 
-    Amazon Send-to-Kindle converts EPUBs to KFX/YJBinary where `pos` tracks internal HTML/element
-    bytes (~1.347x visible stripped text length, immune to extra HTML/span wrappers).
+    Amazon Send-to-Kindle converts EPUBs to KF8/KFX where `pos` tracks visible text plus ~45 bytes
+    of internal markup/aid overhead per block element (`<p>`, `<div>`, headings, `<li>`).
     """
     if not epub_path or not os.path.exists(epub_path):
         return 450000, []
@@ -338,6 +338,7 @@ def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
 
             spine_items: List[Tuple[str, int]] = []
             text_total = 0
+            block_count = 0
             for iref in opf_root.findall(".//{*}spine/{*}itemref"):
                 idref = iref.attrib.get("idref")
                 href = manifest.get(idref or "")
@@ -346,12 +347,15 @@ def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
                 full_href = f"{opf_dir}/{href}".lstrip("/") if opf_dir else href
                 try:
                     raw = zf.read(full_href).decode("utf-8", errors="ignore")
-                    text_len = max(1, len(re.sub(r"<[^>]+>", "", raw)))
+                    m = re.search(r"<body[^>]*>(.*)</body>", raw, re.S | re.I)
+                    body = m.group(1) if m else raw
+                    block_count += len(re.findall(r"<(?:p|div|h[1-6]|li)\b", body, re.I))
+                    text_len = max(1, len(re.sub(r"<[^>]+>", "", body)))
                 except KeyError:
                     text_len = 1000
                 spine_items.append((href, text_len))
                 text_total += text_len
-            kindle_total_pos = max(int(round(text_total * 1.347)), 10000)
+            kindle_total_pos = max(text_total + 45 * block_count, 10000)
             return kindle_total_pos, spine_items
     except Exception as exc:
         logger.warning(f"EPUB spine inspection failed for {epub_path}: {exc}")
