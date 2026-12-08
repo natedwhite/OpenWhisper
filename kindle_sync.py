@@ -311,16 +311,20 @@ def _parse_kindle_time_ms(ts_str: str) -> int:
 # ---------------------------------------------------------------------------
 
 def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
-    """Return `(total_chars, [(href, char_len), ...])` for an EPUB."""
+    """Return `(kindle_total_pos, [(href, char_len), ...])` for an EPUB.
+
+    Amazon Send-to-Kindle converts EPUBs to KFX/YJBinary where `pos` tracks internal HTML/element
+    bytes (~1.113x raw XHTML UTF-8 bytes, empirically calibrated against live Kindle PDOCs).
+    """
     if not epub_path or not os.path.exists(epub_path):
-        return 350000, []
+        return 450000, []
     try:
         with zipfile.ZipFile(epub_path, "r") as zf:
             container_xml = zf.read("META-INF/container.xml")
             c_root = ET.fromstring(container_xml)
             rf = c_root.find(".//{*}rootfile")
             if rf is None:
-                return 350000, []
+                return 450000, []
             opf_path = rf.attrib.get("full-path", "")
             opf_dir = os.path.dirname(opf_path)
             opf_root = ET.fromstring(zf.read(opf_path))
@@ -333,7 +337,7 @@ def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
                     manifest[iid] = href
 
             spine_items: List[Tuple[str, int]] = []
-            total = 0
+            raw_xhtml_bytes = 0
             for iref in opf_root.findall(".//{*}spine/{*}itemref"):
                 idref = iref.attrib.get("idref")
                 href = manifest.get(idref or "")
@@ -341,13 +345,16 @@ def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
                     continue
                 full_href = f"{opf_dir}/{href}".lstrip("/") if opf_dir else href
                 try:
-                    raw = zf.read(full_href).decode("utf-8", errors="ignore")
+                    raw_bytes = zf.read(full_href)
+                    raw_xhtml_bytes += len(raw_bytes)
+                    raw = raw_bytes.decode("utf-8", errors="ignore")
                     text_len = max(1, len(re.sub(r"<[^>]+>", "", raw)))
                 except KeyError:
+                    raw_xhtml_bytes += 1200
                     text_len = 1000
                 spine_items.append((href, text_len))
-                total += text_len
-            return max(total, 10000), spine_items
+            kindle_total_pos = max(int(round(raw_xhtml_bytes * 1.113)), 10000)
+            return kindle_total_pos, spine_items
     except Exception as exc:
         logger.warning(f"EPUB spine inspection failed for {epub_path}: {exc}")
-        return 350000, []
+        return 450000, []
