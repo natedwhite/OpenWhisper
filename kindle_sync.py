@@ -314,7 +314,7 @@ def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
     """Return `(kindle_total_pos, [(href, char_len), ...])` for an EPUB.
 
     Amazon Send-to-Kindle converts EPUBs to KFX/YJBinary where `pos` tracks internal HTML/element
-    bytes (~1.113x raw XHTML UTF-8 bytes, empirically calibrated against live Kindle PDOCs).
+    bytes (~1.347x visible stripped text length, immune to extra HTML/span wrappers).
     """
     if not epub_path or not os.path.exists(epub_path):
         return 450000, []
@@ -337,7 +337,7 @@ def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
                     manifest[iid] = href
 
             spine_items: List[Tuple[str, int]] = []
-            raw_xhtml_bytes = 0
+            text_total = 0
             for iref in opf_root.findall(".//{*}spine/{*}itemref"):
                 idref = iref.attrib.get("idref")
                 href = manifest.get(idref or "")
@@ -345,15 +345,13 @@ def inspect_epub_spine(epub_path: str) -> Tuple[int, List[Tuple[str, int]]]:
                     continue
                 full_href = f"{opf_dir}/{href}".lstrip("/") if opf_dir else href
                 try:
-                    raw_bytes = zf.read(full_href)
-                    raw_xhtml_bytes += len(raw_bytes)
-                    raw = raw_bytes.decode("utf-8", errors="ignore")
+                    raw = zf.read(full_href).decode("utf-8", errors="ignore")
                     text_len = max(1, len(re.sub(r"<[^>]+>", "", raw)))
                 except KeyError:
-                    raw_xhtml_bytes += 1200
                     text_len = 1000
                 spine_items.append((href, text_len))
-            kindle_total_pos = max(int(round(raw_xhtml_bytes * 1.113)), 10000)
+                text_total += text_len
+            kindle_total_pos = max(int(round(text_total * 1.347)), 10000)
             return kindle_total_pos, spine_items
     except Exception as exc:
         logger.warning(f"EPUB spine inspection failed for {epub_path}: {exc}")
