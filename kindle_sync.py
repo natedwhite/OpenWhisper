@@ -37,6 +37,7 @@ KINDLE_SW_VERSION = "1184366692"
 
 SYNC_METADATA_URL = "https://todo-ta-g7g.amazon.com/FionaTodoListProxy/syncMetaData"
 SIDECAR_URL = "https://cde-ta-g7g.amazon.com/FionaCDEServiceEngine/sidecar"
+DOWNLOAD_CONTENT_URL = "https://cde-ta-g7g.amazon.com/FionaCDEServiceEngine/FSDownloadContent"
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +293,74 @@ def set_kindle_sidecar(
         )
     if resp.status_code != 200:
         raise RuntimeError(f"Kindle sidecar POST HTTP {resp.status_code}: {resp.text[:200]}")
+
+
+
+def get_pdoc_exact_length(
+    auth_json_str: str,
+    asin: str,
+    content_type: str = "PDOC",
+    on_token_refresh: Optional[Callable[[str], None]] = None,
+) -> Optional[int]:
+    """Fetch the first 64 KB MOBI/KF8 header from FSDownloadContent and return Amazon's exact text_length."""
+    import struct
+
+    auth = authenticator_from_json(auth_json_str, on_token_refresh=on_token_refresh)
+    try:
+        with httpx.Client(auth=auth, timeout=20.0, follow_redirects=True) as client:
+            resp = client.get(
+                DOWNLOAD_CONTENT_URL,
+                params={"type": content_type, "key": asin},
+                headers={"Range": "bytes=0-65535"},
+            )
+            if resp.status_code not in (200, 206) or len(resp.content) < 96:
+                return None
+            data = resp.content
+            if data[60:68] != b"BOOKMOBI":
+                return None
+            num_records = struct.unpack(">H", data[76:78])[0]
+            if num_records < 1:
+                return None
+            rec0_off = struct.unpack(">I", data[78:82])[0]
+            if rec0_off + 24 > len(data):
+                return None
+            text_length = struct.unpack(">I", data[rec0_off + 4 : rec0_off + 8])[0]
+            # Check EXTH 121 (KF8 boundary record) for joint MOBI6+KF8 Send-to-Kindle files
+            if rec0_off + 132 <= len(data) and data[rec0_off + 16 : rec0_off + 20] == b"MOBI":
+                mobi_hdr_len = struct.unpack(">I", data[rec0_off + 20 : rec0_off + 24])[0]
+                exth_flags = struct.unpack(">I", data[rec0_off + 128 : rec0_off + 132])[0]
+                if exth_flags & 0x40:
+                    exth_off = rec0_off + 16 + mobi_hdr_len
+                    if exth_off + 12 <= len(data) and data[exth_off : exth_off + 4] == b"EXTH":
+                        exth_count = struct.unpack(">I", data[exth_off + 8 : exth_off + 12])[0]
+                        pos = exth_off + 12
+                        kf8_rec_idx = None
+                        for _ in range(exth_count):
+                            if pos + 8 > len(data):
+                                break
+                            rtype, rlen = struct.unpack(">II", data[pos : pos + 8])
+                            if rtype == 121 and rlen >= 12 and pos + 12 <= len(data):
+                                kf8_rec_idx = struct.unpack(">I", data[pos + 8 : pos + 12])[0]
+                                break
+                            pos += max(8, rlen)
+                        if kf8_rec_idx is not None and kf8_rec_idx < num_records:
+                            entry_off = 78 + kf8_rec_idx * 8
+                            if entry_off + 4 <= len(data):
+                                kf8_off = struct.unpack(">I", data[entry_off : entry_off + 4])[0]
+                                if kf8_off > 0:
+                                    r2 = client.get(
+                                        DOWNLOAD_CONTENT_URL,
+                                        params={"type": content_type, "key": asin},
+                                        headers={"Range": f"bytes={kf8_off}-{kf8_off + 64}"},
+                                    )
+                                    if r2.status_code in (200, 206) and len(r2.content) >= 8:
+                                        kf8_len = struct.unpack(">I", r2.content[4:8])[0]
+                                        if kf8_len > 0:
+                                            return kf8_len
+            return text_length if text_length > 0 else None
+    except Exception as exc:
+        logger.warning(f"FSDownloadContent exact length fetch failed for {asin}: {exc}")
+        return None
 
 
 def _parse_kindle_time_ms(ts_str: str) -> int:
