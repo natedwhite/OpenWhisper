@@ -1,50 +1,30 @@
 """
-Minimal FastAPI example for:
-1. On-demand headless Playwright Amazon PKCE OAuth login (Kindle for iOS AGZZ1ST63LKBW)
-2. Reusing the single ADP credential (adp_token + device_private_key) with stkclient
+Minimal FastAPI WebSocket example for on-demand Amazon PKCE OAuth login
+via headless Playwright CDP screencast.
+
+Chromium only launches while the user is signing in and closes immediately
+once `/ap/maplanding` returns the authorization code.
 """
+
 import asyncio
 import json
-import logging
+from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 import kindle_sync
-import sync_store
 
-logger = logging.getLogger(__name__)
 app = FastAPI()
-
-
-def stk_client_from_kindle_auth(kindle_auth_json: str):
-    """Build an stkclient.Client directly from the single Kindle-for-iOS ADP credential."""
-    import stkclient
-    from stkclient.model import DeviceInfo
-
-    kd = json.loads(kindle_auth_json)
-    di = DeviceInfo(
-        device_private_key=kd["device_private_key"],
-        adp_token=kd["adp_token"],
-        device_type=kd["device_info"]["device_type"],
-        device_serial_number=kd["device_info"]["device_serial_number"],
-        account_pool=kd.get("customer_info", {}).get("account_pool", "Amazon"),
-        user_directed_id=kd.get("customer_info", {}).get("user_id", ""),
-        user_device_name=kd["device_info"].get("device_name", "Kindle"),
-        home_region=kd.get("customer_info", {}).get("home_region", "NA"),
-    )
-    return stkclient.Client(di)
+AUTH_OUTPUT_PATH = Path("kindle_auth.json")
 
 
 @app.websocket("/ws/kindle-login")
-async def ws_kindle_login(ws: WebSocket, user_key: str = "default"):
-    """Stream Amazon's Kindle OAuth sign-in page over WebSockets and capture the PKCE code."""
+async def ws_kindle_login(ws: WebSocket):
     await ws.accept()
     oauth_ctx = kindle_sync.build_kindle_oauth("us")
     captured_code: asyncio.Future[str] = asyncio.get_running_loop().create_future()
 
     def check_url(url: str) -> None:
-        if captured_code.done():
-            return
-        if "/ap/maplanding" in url:
+        if not captured_code.done() and "/ap/maplanding" in url:
             try:
                 captured_code.set_result(kindle_sync.extract_auth_code(url))
             except Exception:
@@ -119,13 +99,8 @@ async def ws_kindle_login(ws: WebSocket, user_key: str = "default"):
             input_task = asyncio.create_task(pump_input())
             auth_code = await asyncio.wait_for(captured_code, timeout=300)
             kdata = await asyncio.to_thread(kindle_sync.register_kindle_device, oauth_ctx, auth_code)
+            AUTH_OUTPUT_PATH.write_text(json.dumps(kdata, indent=2), encoding="utf-8")
             device_name = kdata.get("device_info", {}).get("device_name", "Kindle")
-
-            sync_store.upsert_user_account(
-                user_key,
-                kindle_auth_json=json.dumps(kdata),
-                kindle_device_name=device_name,
-            )
             await ws.send_json({"type": "complete", "device_name": device_name})
     except asyncio.CancelledError:
         pass
